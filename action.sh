@@ -37,6 +37,7 @@ max_run_duration=3d
 subnet=
 preemptible=
 ephemeral=
+jit=false
 no_external_address=
 actions_preinstalled=
 maintenance_policy_terminate=
@@ -67,6 +68,7 @@ while getopts_long :h opt \
   subnet optional_argument \
   preemptible required_argument \
   ephemeral required_argument \
+  jit optional_argument \
   no_external_address required_argument \
   actions_preinstalled required_argument \
   arm required_argument \
@@ -139,6 +141,9 @@ do
     ephemeral)
       ephemeral=$OPTLARG
       ;;
+    jit)
+      jit=${OPTLARG:-$jit}
+      ;;
     no_external_address)
       no_external_address=$OPTLARG
       ;;
@@ -169,6 +174,9 @@ do
   esac
 done
 
+token=${token:-${GCE_GH_TOKEN:-}}
+service_account_key=${service_account_key:-${GCE_SA_KEY:-}}
+
 function gcloud_auth {
   # NOTE: when --project is specified, it updates the config
   echo ${service_account_key} | gcloud --project  ${project_id} --quiet auth activate-service-account --key-file - &>/dev/null
@@ -184,14 +192,36 @@ function start_vm {
     gcloud_auth
   fi
 
-  RUNNER_TOKEN=$(curl -S -s -XPOST \
-      -H "authorization: Bearer ${token}" \
-      https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners/registration-token |\
-      jq -r .token)
-  echo "✅ Successfully got the GitHub Runner registration token"
-
   VM_ID="${vm_name_prefix}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-  service_account_flag=$([[ -z "${runner_service_account}" ]] || echo "--service-account=${runner_service_account}")
+
+  if [[ "${jit}" == "true" ]]; then
+    # A just-in-time configuration registers exactly this one ephemeral runner. Unlike a
+    # repository registration token it cannot register further runners, so a job that reads
+    # the VM metadata gains nothing beyond its own runner.
+    JIT_CONFIG=$(jq -n --arg name "${VM_ID}" \
+        '{name: $name, runner_group_id: 1, labels: [$name], work_folder: "_work"}' |
+      curl -S -s -f -XPOST \
+        -H "authorization: Bearer ${token}" \
+        -H "accept: application/vnd.github+json" \
+        --data @- \
+        https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners/generate-jitconfig |
+      jq -r .encoded_jit_config)
+    [[ -n "${JIT_CONFIG}" && "${JIT_CONFIG}" != null ]]
+    echo "✅ Successfully got the just-in-time runner configuration"
+  else
+    RUNNER_TOKEN=$(curl -S -s -XPOST \
+        -H "authorization: Bearer ${token}" \
+        https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners/registration-token |\
+        jq -r .token)
+    echo "✅ Successfully got the GitHub Runner registration token"
+  fi
+  if [[ "${runner_service_account}" == "none" ]]; then
+    service_account_flag="--no-service-account"
+    scopes_flag="--no-scopes"
+  else
+    service_account_flag=$([[ -z "${runner_service_account}" ]] || echo "--service-account=${runner_service_account}")
+    scopes_flag="--scopes=${scopes}"
+  fi
   image_project_flag=$([[ -z "${image_project}" ]] || echo "--image-project=${image_project}")
   image_flag=$([[ -z "${image}" ]] || echo "--image=${image}")
   image_family_flag=$([[ -z "${image_family}" ]] || echo "--image-family=${image_family}")
@@ -292,6 +322,33 @@ function start_vm {
     fi
   fi
 
+  if [[ "${jit}" == "true" ]]; then
+    # The VM needs no Google rights: it runs one job, then powers off. The workflow deletes it
+    # (and the next start removes any stopped VM of this prefix); Compute Engine deletes a
+    # Spot VM still running after max_run_duration.
+    if [[ "$runner_ver" = "latest" ]]; then
+      runner_ver=$(curl -sL https://api.github.com/repos/actions/runner/releases/latest | jq -r '.tag_name' | sed -e 's/^v//')
+    fi
+    runner_arch=$([[ "${arm}" == "true" ]] && echo arm64 || echo x64)
+    startup_script="#!/bin/bash
+    trap poweroff ERR
+    set -e
+    nohup sh -c 'sleep ${max_run_duration}; poweroff' >/dev/null 2>&1 &
+    mkdir -p /actions-runner
+    cd /actions-runner
+    curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v${runner_ver}/actions-runner-linux-${runner_arch}-${runner_ver}.tar.gz
+    tar xzf runner.tar.gz
+    ./bin/installdependencies.sh
+    RUNNER_ALLOW_RUNASROOT=1 ./run.sh --jitconfig ${JIT_CONFIG} || true
+    poweroff
+    "
+    for stale in $(gcloud compute instances list --zones=${machine_zone} \
+        --filter="name~^${vm_name_prefix}- AND status=TERMINATED" --format='value(name)'); do
+      echo "Deleting stopped ${stale} of an earlier run"
+      gcloud --quiet compute instances delete "${stale}" --zone=${machine_zone} || true
+    done
+  fi
+
   # GCE VM label values requirements:
   # - can contain only lowercase letters, numeric characters, underscores, and dashes
   # - have a maximum length of 63 characters
@@ -322,7 +379,7 @@ function start_vm {
     ${disk_size_flag} \
     ${boot_disk_type_flag} \
     --machine-type=${machine_type} \
-    --scopes=${scopes} \
+    ${scopes_flag} \
     ${service_account_flag} \
     ${image_project_flag} \
     ${image_flag} \
@@ -340,7 +397,13 @@ function start_vm {
 
   safety_off
   while (( i++ < 60 )); do
-    GH_READY=$(gcloud compute instances describe ${VM_ID} --zone=${machine_zone} --format='json(labels)' | jq -r .labels.gh_ready)
+    if [[ "${jit}" == "true" ]]; then
+      GH_READY=$(curl -s -H "authorization: Bearer ${token}" \
+          "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" |
+        jq -r --arg name "${VM_ID}" '[.runners[] | select(.name == $name and .status == "online")] | if length > 0 then 1 else 0 end')
+    else
+      GH_READY=$(gcloud compute instances describe ${VM_ID} --zone=${machine_zone} --format='json(labels)' | jq -r .labels.gh_ready)
+    fi
     if [[ $GH_READY == 1 ]]; then
       break
     fi

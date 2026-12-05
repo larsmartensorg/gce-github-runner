@@ -78,6 +78,14 @@ inputs:
     description: Set GitHub runner to be ephemeral; https://docs.github.com/en/actions/hosting-your-own-runners/autoscaling-with-self-hosted-runners#using-ephemeral-runners-for-autoscaling
     default: false
     required: true
+  jit:
+    description: >-
+      Register the VM's runner with a just-in-time configuration (one ephemeral runner, needs a
+      token that may administer the repository's runners), check readiness through GitHub
+      instead of a VM label, and power the VM off after its job. With runner_service_account
+      "none" the VM then needs no Google rights; the workflow deletes it.
+    default: false
+    required: false
   no_external_address:
     description: Disables external IP address for the worker
     default: false
@@ -124,9 +132,7 @@ runs:
       run: >
         ${{ github.action_path }}/action.sh
         --command=start
-        --token=${{ inputs.token }}
         --project_id=${{ inputs.project_id }}
-        --service_account_key='${{ inputs.service_account_key }}'
         --runner_ver=${{ inputs.runner_ver }}
         --vm_name_prefix=${{ inputs.vm_name_prefix }}
         --machine_zone=${{ inputs.machine_zone }}
@@ -145,9 +151,14 @@ runs:
         --boot_disk_type=${{ inputs.boot_disk_type }}
         --preemptible=${{ inputs.preemptible }}
         --ephemeral=${{ inputs.ephemeral }}
+        --jit=${{ inputs.jit }}
         --no_external_address=${{ inputs.no_external_address }}
         --actions_preinstalled=${{ inputs.actions_preinstalled }}
         --maintenance_policy_terminate=${{ inputs.maintenance_policy_terminate }}
         --arm=${{ inputs.arm }}
         --min_cpu_platform='${{ inputs.min_cpu_platform }}'
       shell: bash
+      env:
+        # Passed through the environment so the token and key stay out of the process list.
+        GCE_GH_TOKEN: ${{ inputs.token }}
+        GCE_SA_KEY: ${{ inputs.service_account_key }}
