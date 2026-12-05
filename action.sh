@@ -33,6 +33,7 @@ image_family=
 network=
 scopes=
 shutdown_timeout=
+max_run_duration=3d
 subnet=
 preemptible=
 ephemeral=
@@ -62,6 +63,7 @@ while getopts_long :h opt \
   network optional_argument \
   scopes required_argument \
   shutdown_timeout required_argument \
+  max_run_duration optional_argument \
   subnet optional_argument \
   preemptible required_argument \
   ephemeral required_argument \
@@ -124,6 +126,9 @@ do
       ;;
     shutdown_timeout)
       shutdown_timeout=$OPTLARG
+      ;;
+    max_run_duration)
+      max_run_duration=${OPTLARG:-$max_run_duration}
       ;;
     subnet)
       subnet=${OPTLARG-$subnet}
@@ -192,7 +197,7 @@ function start_vm {
   image_family_flag=$([[ -z "${image_family}" ]] || echo "--image-family=${image_family}")
   disk_size_flag=$([[ -z "${disk_size}" ]] || echo "--boot-disk-size=${disk_size}")
   boot_disk_type_flag=$([[ -z "${boot_disk_type}" ]] || echo "--boot-disk-type=${boot_disk_type}")
-  preemptible_flag=$([[ "${preemptible}" == "true" ]] && echo "--provisioning-model=SPOT --instance-termination-action=DELETE --max-run-duration=3d" || echo "")
+  preemptible_flag=$([[ "${preemptible}" == "true" ]] && echo "--provisioning-model=SPOT --instance-termination-action=DELETE --max-run-duration=${max_run_duration}" || echo "")
   ephemeral_flag=$([[ "${ephemeral}" == "true" ]] && echo "--ephemeral" || echo "")
   no_external_address_flag=$([[ "${no_external_address}" == "true" ]] && echo "--no-address" || echo "")
   network_flag=$([[ ! -z "${network}"  ]] && echo "--network=${network}" || echo "")
@@ -249,7 +254,7 @@ function start_vm {
 	./svc.sh start && \\
 	gcloud compute instances add-labels ${VM_ID} --zone=${machine_zone} --labels=gh_ready=1
 	# 3 days represents the max workflow runtime. This will shutdown the instance if everything else fails.
-	nohup sh -c \"sleep 3d && ${shutdown_command}\" > /dev/null &
+	nohup sh -c \"sleep ${max_run_duration} && ${shutdown_command}\" > /dev/null &
   "
 
   if $actions_preinstalled ; then
